@@ -24,6 +24,7 @@ import com.guardfind.backend.miniapp.controller.MiniappAuthController;
 import com.guardfind.backend.miniapp.mapper.MiniappUserMapper;
 import com.guardfind.backend.miniapp.model.entity.MiniappUserDO;
 import com.guardfind.backend.miniapp.service.WechatCodeExchange;
+import com.guardfind.backend.miniapp.util.StpMiniappUtil;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,10 +38,12 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
 class MiniappProfileTest {
     private MiniappUserMapper users;
+    private WechatCodeExchange wechat;
     private MockMvc mvc;
 
     @BeforeEach
@@ -55,12 +58,43 @@ class MiniappProfileTest {
         user.setIsPropertyManager(0);
         when(users.selectById(42L)).thenReturn(user);
         MiniappUserContextHolder.setUserId(42L);
-        mvc = MockMvcBuilders.standaloneSetup(new MiniappAuthController(users, mock(WechatCodeExchange.class))).build();
+        wechat = mock(WechatCodeExchange.class);
+        mvc = MockMvcBuilders.standaloneSetup(new MiniappAuthController(users, wechat)).build();
     }
 
     @AfterEach
     void clear() {
         MiniappUserContextHolder.clear();
+    }
+
+    @Test
+    void phoneAuthorizationIsRequiredBeforeExchangingAnyCredentials() throws Exception {
+        mvc.perform(post("/miniapp/auth/login").contentType(MediaType.APPLICATION_JSON)
+            .content("{\"authType\":\"WECHAT\",\"code\":\"session-code\"}")).andExpect(status().isBadRequest());
+        verifyNoInteractions(wechat, users);
+    }
+
+    @Test
+    void phoneLoginCreatesOpenidAccountUsingOnlyVerifiedPhone() throws Exception {
+        when(wechat.exchange("session-code")).thenReturn("test-openid");
+        when(wechat.exchangePhone("phone-code")).thenReturn("13800000000");
+        when(users.insert(any(MiniappUserDO.class))).thenAnswer(invocation -> {
+            MiniappUserDO created = invocation.getArgument(0);
+            created.setId(42L);
+            return 1;
+        });
+        try (var token = mockStatic(StpMiniappUtil.class)) {
+            token.when(StpMiniappUtil::getTokenValue).thenReturn("test-session");
+            mvc.perform(post("/miniapp/auth/login").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"authType\":\"WECHAT\",\"code\":\"session-code\",\"phoneCode\":\"phone-code\"}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.token").value("test-session"));
+        }
+        var user = ArgumentCaptor.forClass(MiniappUserDO.class);
+        verify(users).insert(user.capture());
+        assertEquals("test-openid", user.getValue().getOpenid());
+        assertEquals("13800000000", user.getValue().getPhone());
+        assertEquals(0, user.getValue().getIsPropertyManager());
     }
 
     @Test

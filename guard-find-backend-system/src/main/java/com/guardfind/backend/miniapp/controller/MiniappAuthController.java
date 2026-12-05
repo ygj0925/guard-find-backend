@@ -41,18 +41,20 @@ public class MiniappAuthController {
     private final WechatCodeExchange wechat;
 
     public record LoginReq(@NotBlank @Pattern(regexp = "WECHAT") String authType,
-                           @NotBlank @Size(max = 256) String code) {}
+                           @NotBlank @Size(max = 256) String code, @NotBlank @Size(max = 256) String phoneCode) {}
 
     @PostMapping("/login")
     @RateLimiter(name = "MINIAPP:LOGIN", rate = 30, interval = 60, type = LimitType.IP)
     public Map<String, Object> login(@Valid @RequestBody LoginReq req) {
         String openid = wechat.exchange(req.code());
+        String phone = wechat.exchangePhone(req.phoneCode());
         var query = Wrappers.<MiniappUserDO>lambdaQuery().eq(MiniappUserDO::getOpenid, openid);
         MiniappUserDO user = users.selectOne(query);
         if (user == null) {
             user = new MiniappUserDO();
             user.setOpenid(openid);
             user.setNickname("微信用户");
+            user.setPhone(phone);
             user.setAccountStatus(1);
             user.setIsPropertyManager(0);
             try {
@@ -63,6 +65,14 @@ public class MiniappAuthController {
         }
         if (user == null || !Integer.valueOf(1).equals(user.getAccountStatus()))
             throw new BusinessException("账号不可用");
+        if (!phone.equals(user.getPhone())) {
+            int updated = users.update(null, Wrappers.<MiniappUserDO>lambdaUpdate()
+                .eq(MiniappUserDO::getId, user.getId())
+                .eq(MiniappUserDO::getAccountStatus, 1)
+                .set(MiniappUserDO::getPhone, phone));
+            if (updated == 0)
+                throw new BusinessException("账号不可用");
+        }
         StpMiniappUtil.login(user.getId(), new SaLoginParameter().setTimeout(604800));
         return Map.of("token", StpMiniappUtil.getTokenValue(), "expiresIn", 604800);
     }
