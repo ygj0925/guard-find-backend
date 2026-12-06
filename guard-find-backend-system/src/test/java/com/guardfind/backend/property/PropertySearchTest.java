@@ -220,6 +220,152 @@ class PropertySearchTest {
     }
 
     @Test
+    void districtAndNeighborhoodCombineWithStationOrNumberedLineWithoutTreatingWildcardsAsPatterns() throws Exception {
+        try (var sql = connection.createStatement()) {
+            sql.executeUpdate("UPDATE gf_property SET district='黄浦区', community='南京东路商圈' WHERE id IN (1,2,3,90,91,92)");
+            sql.executeUpdate("UPDATE gf_property SET location_label='人民广场站' WHERE id IN (1,4,90,91,92)");
+            sql.executeUpdate("UPDATE gf_property SET description='地铁2号线南京东路站' WHERE id=2");
+            sql.executeUpdate("UPDATE gf_property SET address='地铁12号线' WHERE id=3");
+        }
+        var query = new PropertyQuery();
+        query.setCity("上海市");
+        query.setDistrict(" 黄浦区 ");
+        query.setNeighborhood(" 南京东路 ");
+        query.setMetroLine("2号线");
+        assertEquals(List.of(2L), ids(query));
+        query.setMetroStation(" 人民广场 ");
+        assertEquals(List.of(1L), ids(query));
+        query.setMetroStation("%_");
+        assertTrue(ids(query).isEmpty());
+        query.setMetroStation(null);
+        query.setNeighborhood("不存在的板块");
+        assertTrue(ids(query).isEmpty());
+        query.setNeighborhood(null);
+        query.setDistrict("黄浦");
+        assertTrue(ids(query).isEmpty());
+    }
+
+    @Test
+    void matchesRoomCountsFromLayoutAndTreatsDiagonalAndThroughOrientationsAsDistinct() throws Exception {
+        try (var sql = connection.createStatement()) {
+            sql.executeUpdate("UPDATE gf_property SET layout='2室1厅1卫', orientation='朝南' WHERE id IN (1,90,91,92)");
+            sql.executeUpdate("UPDATE gf_property SET layout='两室一厅', orientation='南北通透' WHERE id=2");
+            sql.executeUpdate("UPDATE gf_property SET layout='12室1厅', orientation='东南' WHERE id=3");
+            sql.executeUpdate("UPDATE gf_property SET layout='大平层 五房二厅', orientation='西南' WHERE id=4");
+            sql.executeUpdate("UPDATE gf_property SET layout='精装2 居室', orientation='东南向' WHERE id=5");
+            sql.executeUpdate("UPDATE gf_property SET rental_mode='room', title='2室合租' WHERE id=6");
+        }
+        var query = new PropertyQuery();
+        query.setRoomCount(2);
+        assertEquals(List.of(5L, 2L, 1L), ids(query));
+        query.setOrientation("南");
+        assertEquals(List.of(1L), ids(query));
+        query.setOrientation("南北");
+        assertEquals(List.of(2L), ids(query));
+        query.setOrientation(null);
+        query.setRoomCount(5);
+        assertEquals(List.of(3L, 4L), ids(query));
+        query.setOrientation("东南");
+        assertEquals(List.of(3L), ids(query));
+    }
+
+    @Test
+    void floorLabelsAndNumericThirdsSupportBothPublishedFloorFormats() throws Exception {
+        try (var sql = connection.createStatement()) {
+            sql.executeUpdate("UPDATE gf_property SET floor_info='6/18' WHERE id=1");
+            sql.executeUpdate("UPDATE gf_property SET floor_info='7层/共18层' WHERE id=2");
+            sql.executeUpdate("UPDATE gf_property SET floor_info='12层（共18层）' WHERE id=3");
+            sql.executeUpdate("UPDATE gf_property SET floor_info='13/18' WHERE id=4");
+            sql.executeUpdate("UPDATE gf_property SET floor_info='高楼层（共18层）' WHERE id=5");
+            sql.executeUpdate("UPDATE gf_property SET floor_info='5/0' WHERE id=6");
+        }
+        var query = new PropertyQuery();
+        query.setFloorLevel("low");
+        assertEquals(List.of(1L), ids(query));
+        query.setFloorLevel("middle");
+        assertEquals(List.of(3L, 2L), ids(query));
+        query.setFloorLevel("high");
+        assertEquals(List.of(5L, 4L), ids(query));
+    }
+
+    @Test
+    void allRequestedHighlightsAreRequiredAndAvailabilityIncludesTodayAndTheFinalDay() throws Exception {
+        LocalDate today = LocalDate.now();
+        try (var sql = connection.createStatement()) {
+            sql.executeUpdate("UPDATE gf_property SET facilities='[\"阳台\",\"停车位\",\"地暖\"]', description='允许养宠，家具齐全，拎包入住，近地铁，独卫'");
+            sql.executeUpdate("UPDATE gf_property SET description='不允许养宠' WHERE id=4");
+            sql.executeUpdate("UPDATE gf_property SET facilities='[\"停车位\"]' WHERE id=5");
+            sql.executeUpdate("UPDATE gf_property SET available_from='" + today.minusDays(1) + "' WHERE id=1");
+            sql.executeUpdate("UPDATE gf_property SET available_from='" + today + "' WHERE id=2");
+            sql.executeUpdate("UPDATE gf_property SET available_from='" + today.plusDays(10) + "' WHERE id=3");
+        }
+        var query = new PropertyQuery();
+        query.setHighlights("允许养宠,带阳台");
+        assertEquals(List.of(3L, 2L, 1L, 6L), ids(query));
+        query.setHighlights("近地铁,拎包入住,允许养宠,独立卫浴,带阳台,家具齐全,地暖,有车位");
+        query.setAvailableWithinDays(0);
+        assertEquals(List.of(2L, 1L), ids(query));
+        query.setAvailableWithinDays(10);
+        assertEquals(List.of(3L, 2L, 1L), ids(query));
+    }
+
+    @Test
+    void combinesAdvancedAndLegacyFiltersBeforeCountingAndReadingThePage() throws Exception {
+        try (var sql = connection.createStatement()) {
+            sql.executeUpdate("""
+                UPDATE gf_property SET district='静安区',location_label='静安寺站',layout='3室2厅',area_sqm=80,
+                    floor_info='中层',orientation='东北',facilities='["地暖"]',price_unit='month',recommended=1,
+                    available_from=CURRENT_DATE
+                """);
+            sql.executeUpdate("UPDATE gf_property SET available_from=NULL WHERE id=3");
+        }
+        var query = new PropertyQuery();
+        query.setCity("上海市");
+        query.setDistrict("静安区");
+        query.setMetroStation("静安寺");
+        query.setKeyword("泊之湾");
+        query.setRecommended(true);
+        query.setPriceType("rent");
+        query.setPriceUnit("month");
+        query.setRentalMode("whole");
+        query.setMinPrice(new BigDecimal("200"));
+        query.setMinArea(new BigDecimal("80"));
+        query.setOrientation("东北");
+        query.setRoomCount(3);
+        query.setFloorLevel("middle");
+        query.setHighlights("地暖");
+        query.setAvailableWithinDays(30);
+        query.setSort("areaDesc");
+        var pagination = new PageQuery();
+        pagination.setSize(1);
+        var page = service.page(query, pagination);
+        assertEquals(1, page.getTotal());
+        assertEquals(2L, page.getList().get(0).getId());
+    }
+
+    @Test
+    void inclusiveAreaAndStableNullLastSortAreAppliedBeforePaginating() throws Exception {
+        try (var sql = connection.createStatement()) {
+            sql.executeUpdate("UPDATE gf_property SET area_sqm=60.50 WHERE id IN (1,2,3,90,91,92)");
+            sql.executeUpdate("UPDATE gf_property SET area_sqm=75 WHERE id=4");
+        }
+        var query = new PropertyQuery();
+        query.setSort("areaAsc");
+        assertEquals(List.of(3L, 2L, 1L, 4L, 5L, 6L), ids(query));
+        query.setSort("areaDesc");
+        assertEquals(List.of(4L, 3L, 2L, 1L, 5L, 6L), ids(query));
+        query.setMinArea(new BigDecimal("60.50"));
+        query.setMaxArea(new BigDecimal("60.50"));
+        query.setKeyword("泊之湾");
+        var pagination = new PageQuery();
+        pagination.setPage(2);
+        pagination.setSize(1);
+        var page = service.page(query, pagination);
+        assertEquals(3, page.getTotal());
+        assertEquals(2L, page.getList().get(0).getId());
+    }
+
+    @Test
     void priceBoundsAreInclusiveAllowZeroAndSupportSingleSidedRanges() throws Exception {
         var query = new PropertyQuery();
         query.setMinPrice(new BigDecimal("200.00"));
@@ -361,6 +507,17 @@ class PropertySearchTest {
             when(target.page(any(), any())).thenReturn(response);
             var mvc = MockMvcBuilders.standaloneSetup(new PropertyController(target)).setValidator(validator).build();
             mvc.perform(get("/miniapp/property/list").param("city", " 上海市 ")
+                .param("district", " 浦东新区 ")
+                .param("neighborhood", "张江")
+                .param("metroLine", "2号线")
+                .param("metroStation", "张江高科")
+                .param("roomCount", "5")
+                .param("orientation", "东南")
+                .param("floorLevel", "high")
+                .param("minArea", "0")
+                .param("maxArea", "999999.99")
+                .param("availableWithinDays", "0")
+                .param("highlights", "带阳台,允许养宠")
                 .param("propertyType", " house ")
                 .param("priceType", " rent ")
                 .param("rentalMode", " shared ")
@@ -373,6 +530,17 @@ class PropertySearchTest {
             var query = ArgumentCaptor.forClass(PropertyQuery.class);
             verify(target).page(query.capture(), any());
             assertEquals("上海市", query.getValue().getCity());
+            assertEquals("浦东新区", query.getValue().getDistrict());
+            assertEquals("张江", query.getValue().getNeighborhood());
+            assertEquals("2号线", query.getValue().getMetroLine());
+            assertEquals("张江高科", query.getValue().getMetroStation());
+            assertEquals(5, query.getValue().getRoomCount());
+            assertEquals("东南", query.getValue().getOrientation());
+            assertEquals("high", query.getValue().getFloorLevel());
+            assertEquals(BigDecimal.ZERO, query.getValue().getMinArea());
+            assertEquals(new BigDecimal("999999.99"), query.getValue().getMaxArea());
+            assertEquals(0, query.getValue().getAvailableWithinDays());
+            assertEquals("带阳台,允许养宠", query.getValue().getHighlights());
             assertEquals("house", query.getValue().getPropertyType());
             assertEquals("rent", query.getValue().getPriceType());
             assertEquals("shared", query.getValue().getRentalMode());
@@ -399,17 +567,25 @@ class PropertySearchTest {
             validator.afterPropertiesSet();
             var target = mock(PropertyService.class);
             var mvc = MockMvcBuilders.standaloneSetup(new PropertyController(target)).setValidator(validator).build();
-            var invalid = List.of(Map.of("propertyType", "office"), Map.of("priceType", "lease"), Map
-                .of("rentalMode", "other"), Map.of("priceUnit", "year"), Map.of("activityId", ""), Map
-                    .of("activityId", "Bad_ID"), Map.of("activityId", "a".repeat(41)), Map
-                        .of("recommended", "maybe"), Map.of("sort", "price"), Map.of("sort", ""), Map
-                            .of("sort", " "), Map.of("sort", "price DESC; DROP TABLE gf_property"), Map
-                                .of("keyword", "湾".repeat(65)), Map.of("minPrice", "-0.01"), Map
-                                    .of("maxPrice", "-0.01"), Map.of("minPrice", "1.001"), Map
-                                        .of("maxPrice", "2.123"), Map.of("minPrice", "10000000000"), Map
-                                            .of("maxPrice", "9999999999.999"), Map.of("maxPrice", "10000000000"), Map
-                                                .of("minPrice", "200", "maxPrice", "100"), Map
-                                                    .of("minPrice", "not-a-number"));
+            var invalid = List.of(Map.of("district", "区".repeat(51)), Map.of("roomCount", "0"), Map
+                .of("roomCount", "6"), Map.of("orientation", "南|东"), Map.of("floorLevel", "top"), Map
+                    .of("minArea", "-1"), Map.of("maxArea", "1000000"), Map.of("minArea", "10.123"), Map
+                        .of("minArea", "80", "maxArea", "40"), Map.of("availableWithinDays", "1"), Map
+                            .of("highlights", "地暖,未知"), Map.of("highlights", "带阳台,"), Map
+                                .of("propertyType", "office"), Map.of("priceType", "lease"), Map
+                                    .of("rentalMode", "other"), Map.of("priceUnit", "year"), Map
+                                        .of("activityId", ""), Map.of("activityId", "Bad_ID"), Map.of("activityId", "a"
+                                            .repeat(41)), Map.of("recommended", "maybe"), Map.of("sort", "price"), Map
+                                                .of("sort", ""), Map.of("sort", " "), Map
+                                                    .of("sort", "price DESC; DROP TABLE gf_property"), Map
+                                                        .of("keyword", "湾".repeat(65)), Map.of("minPrice", "-0.01"), Map
+                                                            .of("maxPrice", "-0.01"), Map.of("minPrice", "1.001"), Map
+                                                                .of("maxPrice", "2.123"), Map
+                                                                    .of("minPrice", "10000000000"), Map
+                                                                        .of("maxPrice", "9999999999.999"), Map
+                                                                            .of("maxPrice", "10000000000"), Map
+                                                                                .of("minPrice", "200", "maxPrice", "100"), Map
+                                                                                    .of("minPrice", "not-a-number"));
             for (var params : invalid) {
                 var request = get("/miniapp/property/list");
                 params.forEach((name, value) -> request.param(name, value));

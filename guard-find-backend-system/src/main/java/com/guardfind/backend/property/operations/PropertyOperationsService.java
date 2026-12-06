@@ -274,7 +274,10 @@ public class PropertyOperationsService {
         var args = new ArrayList<Object>();
         if (managers)
             from += " AND u.is_property_manager=1 AND u.account_status=1";
-        if (!blank(keyword)) {
+        if (isMobile(keyword)) {
+            from += " AND u.phone=?";
+            args.add(keyword.trim());
+        } else if (!blank(keyword)) {
             from += " AND (u.nickname LIKE ? ESCAPE '!' OR CAST(u.id AS CHAR)=?)";
             args.add(like(keyword));
             args.add(keyword.trim());
@@ -339,6 +342,52 @@ public class PropertyOperationsService {
             ticket.put("logs", db
                 .rows("SELECT l.*,u.nickname admin_name FROM gf_property_support_log l LEFT JOIN sys_user u ON u.id=l.admin_id WHERE l.user_id=? ORDER BY l.create_time DESC,l.id DESC LIMIT 100", user));
         return ticket;
+    }
+
+    private static boolean isMobile(String phone) {
+        return phone != null && phone.trim().matches("1[3-9][0-9]{9}");
+    }
+
+    public record ConsultTarget(boolean support, String peerId, String peerName) {}
+
+    /** 只按当前上架房源的联系方式路由新咨询，不更改产权、接待分配或历史会话。 */
+    @Transactional(rollbackFor = Exception.class)
+    public ConsultTarget startConsult(long user, long propertyId) {
+        var property = db.one("""
+            SELECT p.contact_phone, m.id manager_id, m.nickname manager_name,
+                   u.id owner_id, u.nickname owner_name
+              FROM gf_property p
+              LEFT JOIN gf_property_operation o ON o.property_id=p.id
+              LEFT JOIN gf_miniapp_user m ON m.id=o.manager_id AND m.deleted=0
+                   AND m.account_status=1 AND m.is_property_manager=1
+              LEFT JOIN gf_miniapp_user u ON u.id=p.user_id AND u.deleted=0 AND u.account_status=1
+             WHERE p.id=? AND p.status=2 AND p.deleted=0
+            """, propertyId);
+        String viewer = Long.toString(user);
+        String phone = text(property, "contactPhone").trim();
+        ConsultTarget target = null;
+        if (isMobile(phone)) {
+            // 先判重再排除本人，避免同号账号被误认为唯一联系人。
+            var matches = db.rows("""
+                SELECT id,nickname FROM gf_miniapp_user
+                WHERE phone=? AND deleted=0 AND account_status=1 LIMIT 2
+                """, phone);
+            if (matches.size() == 1 && !viewer.equals(matches.get(0).get("id"))) {
+                var contact = matches.get(0);
+                target = new ConsultTarget(false, text(contact, "id"), text(contact, "nickname"));
+            }
+        }
+        if (target == null) {
+            for (String role : List.of("manager", "owner")) {
+                String peer = text(property, role + "Id");
+                if (!peer.isEmpty() && !peer.equals(viewer)) {
+                    target = new ConsultTarget(false, peer, text(property, role + "Name"));
+                    break;
+                }
+            }
+        }
+        consult(user, propertyId, target == null);
+        return target == null ? new ConsultTarget(true, null, null) : target;
     }
 
     @Transactional(rollbackFor = Exception.class)

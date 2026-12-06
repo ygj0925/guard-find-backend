@@ -65,7 +65,7 @@ public class PropertyController {
         return propertyService.create(userId, req);
     }
 
-    @Operation(summary = "房源广场", description = "已上架房源,支持城市/类型/租售/模式、关键词、价格区间及排序")
+    @Operation(summary = "房源广场", description = "已上架房源，支持位置、户型、租售、价格、面积、朝向、楼层、亮点、入住时间及排序")
     @GetMapping("/list")
     public PageResp<PropertyResp> list(@Valid @ModelAttribute PropertyQuery query, PageQuery pageQuery) {
         return propertyService.page(query, pageQuery);

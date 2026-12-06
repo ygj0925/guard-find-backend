@@ -16,14 +16,26 @@
 
 package com.guardfind.backend.property.model.req;
 
+import cn.hutool.core.util.StrUtil;
 import lombok.Data;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Positive;
 import io.swagger.v3.oas.annotations.media.Schema;
 
 /** Owner is a miniapp identity, never a sys_user administrator. */
 @Data
 public class PropertyAdminCreateReq extends PropertyReq {
-    @Schema(description = "房东小程序用户 ID，留空时由后台管理")
+    public static final String OWNER_PHONE_PATTERN = "1[3-9][0-9]{9}";
+
+    @Schema(description = "房东小程序用户 ID，ID 和手机号均留空时由后台管理")
     @Positive(message = "房东用户 ID 必须为正整数")
     private Long ownerId;
+
+    @Schema(description = "房东已授权的小程序手机号，和用户 ID 同时填写时必须匹配同一账号")
+    @Pattern(regexp = OWNER_PHONE_PATTERN, message = "请输入有效的房东手机号")
+    private String ownerPhone;
+
+    public void setOwnerPhone(String ownerPhone) {
+        this.ownerPhone = StrUtil.trimToNull(ownerPhone);
+    }
 }

@@ -55,6 +55,11 @@ public class PropertyOperationsController {
         operations.consult(MiniappUserContextHolder.getUserIdRequired(), id, support);
     }
 
+    @PostMapping("/miniapp/property/{id}/consult/target")
+    public PropertyOperationsService.ConsultTarget startConsult(@PathVariable long id) {
+        return operations.startConsult(MiniappUserContextHolder.getUserIdRequired(), id);
+    }
+
     @GetMapping("/miniapp/property/operations/bookings")
     public Map<String, Object> mine(@RequestParam(defaultValue = "guest") String role,
                                     @RequestParam(required = false) Integer status,

@@ -66,9 +66,9 @@ class PropertyOperationsTest {
         ds.setURL("jdbc:h2:mem:ops" + System.nanoTime() + ";MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1");
         jdbc = new JdbcTemplate(ds);
         tx = new DataSourceTransactionManager(ds);
-        jdbc.execute("CREATE TABLE gf_miniapp_user(id BIGINT PRIMARY KEY,nickname VARCHAR(100),avatar VARCHAR(300),openid VARCHAR(100),account_status INT DEFAULT 1,is_property_manager INT DEFAULT 0,deleted BIGINT DEFAULT 0,create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,update_time TIMESTAMP)");
+        jdbc.execute("CREATE TABLE gf_miniapp_user(id BIGINT PRIMARY KEY,nickname VARCHAR(100),avatar VARCHAR(300),openid VARCHAR(100),phone VARCHAR(20),account_status INT DEFAULT 1,is_property_manager INT DEFAULT 0,deleted BIGINT DEFAULT 0,create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,update_time TIMESTAMP)");
         jdbc.execute("CREATE TABLE sys_user(id BIGINT PRIMARY KEY,nickname VARCHAR(100),status INT DEFAULT 1,deleted BIGINT DEFAULT 0)");
-        jdbc.execute("CREATE TABLE gf_property(id BIGINT PRIMARY KEY,user_id BIGINT,title VARCHAR(100),price DECIMAL(12,2),price_type VARCHAR(10),images VARCHAR(500),address VARCHAR(100),status INT DEFAULT 2,deleted BIGINT DEFAULT 0)");
+        jdbc.execute("CREATE TABLE gf_property(id BIGINT PRIMARY KEY,user_id BIGINT,title VARCHAR(100),price DECIMAL(12,2),price_type VARCHAR(10),images VARCHAR(500),address VARCHAR(100),contact_phone VARCHAR(20),status INT DEFAULT 2,deleted BIGINT DEFAULT 0)");
         jdbc.execute("CREATE TABLE gf_property_booking(id BIGINT PRIMARY KEY,property_id BIGINT,user_id BIGINT,owner_id BIGINT,booking_time TIMESTAMP,contact_name VARCHAR(100),contact_phone VARCHAR(30),remark VARCHAR(500),status INT,create_time TIMESTAMP DEFAULT CURRENT_TIMESTAMP,update_time TIMESTAMP)");
         String sql = Files.readString(Path
             .of("../guard-find-backend-api/src/main/resources/db/changelog/mysql/property_operations_workflow.sql"));
@@ -115,6 +115,56 @@ class PropertyOperationsTest {
 
     private int status() {
         return jdbc.queryForObject("SELECT status FROM gf_property_booking WHERE id=200", Integer.class);
+    }
+
+    @Test
+    void adminPhoneSearchIsExactAndDoesNotReturnAccountPhones() {
+        jdbc.update("UPDATE gf_miniapp_user SET phone='13800000001' WHERE id=4");
+        jdbc.update("UPDATE gf_miniapp_user SET nickname='13800000001' WHERE id=3");
+        var result = operations.users(" 13800000001 ", false, 1, 50);
+        assertThat(result.get("total")).isEqualTo(1L);
+        assertThat(result.get("list").toString()).contains("id=4").doesNotContain("phone", "openid");
+        assertThat(operations.users("13800000001", true, 1, 50).get("total")).isEqualTo(0L);
+        assertThat(operations.users("other", false, 1, 50).get("total")).isEqualTo(1L);
+        assertThat(operations.users("13800000002", false, 1, 50).get("total")).isEqualTo(0L);
+    }
+
+    @Test
+    void contactOverridesManagerAndOwnerWithoutChangingOwnershipOrCreatingTickets() {
+        jdbc.update("INSERT INTO gf_property_operation(property_id,manager_id,update_time) VALUES(100,3,NOW())");
+        jdbc.update("UPDATE gf_property SET contact_phone=' 13800000001 ' WHERE id=100");
+        jdbc.update("UPDATE gf_miniapp_user SET phone='13800000001' WHERE id=4");
+        assertThat(operations.startConsult(1, 100))
+            .isEqualTo(new PropertyOperationsService.ConsultTarget(false, "4", "other"));
+        assertThat(jdbc.queryForObject("SELECT user_id FROM gf_property WHERE id=100", Long.class)).isEqualTo(2L);
+        assertThat(operations.startConsult(4, 100).peerId()).isEqualTo("3");
+        jdbc.update("UPDATE gf_miniapp_user SET phone='13800000001' WHERE id=1");
+        assertThat(operations.startConsult(1, 100).peerId()).isEqualTo("3");
+        jdbc.update("UPDATE gf_miniapp_user SET phone=NULL WHERE id=1");
+        jdbc.update("UPDATE gf_miniapp_user SET account_status=2 WHERE id=4");
+        assertThat(operations.startConsult(1, 100).peerId()).isEqualTo("3");
+        jdbc.update("UPDATE gf_miniapp_user SET account_status=1,deleted=4 WHERE id=4");
+        jdbc.update("UPDATE gf_miniapp_user SET is_property_manager=0 WHERE id=3");
+        assertThat(operations.startConsult(1, 100).peerId()).isEqualTo("2");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM gf_property_support_ticket", Integer.class)).isZero();
+    }
+
+    @Test
+    void unboundPropertyRoutesToSupportUntilPhoneIsRegisteredAndRechecksEachConsult() {
+        jdbc.update("UPDATE gf_property SET user_id=NULL,contact_phone='13900000000' WHERE id=100");
+        assertThat(operations.startConsult(1, 100))
+            .isEqualTo(new PropertyOperationsService.ConsultTarget(true, null, null));
+        assertThat(jdbc
+            .queryForObject("SELECT property_id FROM gf_property_support_ticket WHERE user_id=1", Long.class))
+            .isEqualTo(100L);
+        jdbc.update("UPDATE gf_miniapp_user SET phone='13900000000' WHERE id=3");
+        assertThat(operations.startConsult(1, 100).peerId()).isEqualTo("3");
+        jdbc.update("UPDATE gf_property SET contact_phone=NULL,user_id=1 WHERE id=100");
+        assertThat(operations.startConsult(1, 100).support()).isTrue();
+        jdbc.update("UPDATE gf_property SET status=3 WHERE id=100");
+        assertThatThrownBy(() -> operations.startConsult(1, 100)).hasMessageContaining("不存在");
+        jdbc.update("UPDATE gf_property SET status=2,deleted=100 WHERE id=100");
+        assertThatThrownBy(() -> operations.startConsult(1, 100)).hasMessageContaining("不存在");
     }
 
     private PropertyBookingOperations.Action action(String name) {

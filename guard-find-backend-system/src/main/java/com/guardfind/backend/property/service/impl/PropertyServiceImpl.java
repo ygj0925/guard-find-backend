@@ -18,6 +18,7 @@ package com.guardfind.backend.property.service.impl;
 
 import cn.hutool.core.util.StrUtil;
 import cn.hutool.json.JSONUtil;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.toolkit.Wrappers;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
 import com.guardfind.backend.miniapp.mapper.MiniappUserMapper;
@@ -26,6 +27,7 @@ import com.guardfind.backend.miniapp.model.entity.MiniappUserDO;
 import com.guardfind.backend.property.mapper.PropertyMapper;
 import com.guardfind.backend.property.model.entity.PropertyDO;
 import com.guardfind.backend.property.model.query.PropertyQuery;
+import com.guardfind.backend.property.model.req.PropertyAdminCreateReq;
 import com.guardfind.backend.property.model.req.PropertyReq;
 import com.guardfind.backend.property.model.resp.PropertyManagerResp;
 import com.guardfind.backend.property.model.resp.PropertyResp;
@@ -35,15 +37,18 @@ import com.guardfind.backend.property.service.PropertyService;
 import com.guardfind.backend.property.support.PropertyRespAssembler;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 import top.continew.starter.core.exception.BusinessException;
 import top.continew.starter.extension.crud.model.query.PageQuery;
 import top.continew.starter.extension.crud.model.resp.PageResp;
 
+import java.time.LocalDate;
+import java.util.Arrays;
 import java.util.List;
-import java.util.Objects;
-import org.springframework.transaction.annotation.Transactional;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -52,6 +57,13 @@ import java.util.stream.Collectors;
 @Service
 @RequiredArgsConstructor
 public class PropertyServiceImpl implements PropertyService {
+
+    private static final String LOCATION_TEXT = "CONCAT_WS(' ', district, community, address, location_label, title, description)";
+    private static final Pattern NUMBERED_LINE = Pattern.compile("^(?:地铁)?([0-9]+) *号 *线$");
+    private static final Map<Integer, String> ROOM_PATTERNS = Map
+        .of(1, "[1一]", 2, "[2二两]", 3, "[3三]", 4, "[4四]", 5, "([5-9]|[1-9][0-9]+|[五六七八九]|[一二两三四五六七八九]?十[一二三四五六七八九]?)");
+    private static final Map<String, String> HIGHLIGHT_PATTERNS = Map
+        .of("近地铁", "近地铁|地铁口|地铁旁|地铁上盖", "拎包入住", "拎包入住|拎包即住", "允许养宠", "允许养宠|可养宠|宠物友好|养宠友好", "独立卫浴", "独立卫浴|独立卫生间|独卫", "带阳台", "带阳台|有阳台|独立阳台|大阳台|\"阳台\"", "家具齐全", "家具齐全|家具配齐|家具家电齐全", "地暖", "地暖", "有车位", "有车位|含车位|带车位|停车位|\"车位\"");
 
     private final PropertyMapper propertyMapper;
     @org.springframework.beans.factory.annotation.Autowired
@@ -95,17 +107,23 @@ public class PropertyServiceImpl implements PropertyService {
 
     @Override
     public PageResp<PropertyResp> page(PropertyQuery filters, PageQuery pageQuery) {
-        var wrapper = Wrappers.<PropertyDO>lambdaQuery()
+        var query = Wrappers.<PropertyDO>query();
+        var wrapper = query.lambda()
             .eq(PropertyDO::getStatus, 2)
             .eq(PropertyDO::getDeleted, 0L)
             .eq(Boolean.TRUE.equals(filters.getRecommended()), PropertyDO::isRecommended, true)
             .eq(filters.getPriceUnit() != null, PropertyDO::getPriceUnit, filters.getPriceUnit())
             .eq(StrUtil.isNotBlank(filters.getCity()), PropertyDO::getCity, filters.getCity())
+            .eq(filters.getDistrict() != null, PropertyDO::getDistrict, filters.getDistrict())
             .eq(StrUtil.isNotBlank(filters.getPropertyType()), PropertyDO::getPropertyType, filters.getPropertyType())
             .eq(StrUtil.isNotBlank(filters.getPriceType()), PropertyDO::getPriceType, filters.getPriceType())
             .eq(StrUtil.isNotBlank(filters.getRentalMode()), PropertyDO::getRentalMode, filters.getRentalMode())
             .ge(filters.getMinPrice() != null, PropertyDO::getPrice, filters.getMinPrice())
-            .le(filters.getMaxPrice() != null, PropertyDO::getPrice, filters.getMaxPrice());
+            .le(filters.getMaxPrice() != null, PropertyDO::getPrice, filters.getMaxPrice())
+            .ge(filters.getMinArea() != null, PropertyDO::getAreaSqm, filters.getMinArea())
+            .le(filters.getMaxArea() != null, PropertyDO::getAreaSqm, filters.getMaxArea());
+        applyLocationFilters(wrapper, filters);
+        applyHousingFilters(wrapper, filters);
         if (filters.getActivityId() != null) {
             var ids = homeService.requireActivePropertyIds(filters.getActivityId());
             if (ids.isEmpty()) {
@@ -126,10 +144,72 @@ public class PropertyServiceImpl implements PropertyService {
             wrapper.orderByAsc(PropertyDO::getPrice);
         } else if ("priceDesc".equals(filters.getSort())) {
             wrapper.orderByDesc(PropertyDO::getPrice);
+        } else if ("areaAsc".equals(filters.getSort()) || "areaDesc".equals(filters.getSort())) {
+            // 面积未填的记录统一排在末尾，仍保留在分页总数里。
+            query.orderByAsc("CASE WHEN area_sqm IS NULL THEN 1 ELSE 0 END");
+            wrapper.orderBy(true, "areaAsc".equals(filters.getSort()), PropertyDO::getAreaSqm);
         }
         wrapper.orderByDesc(PropertyDO::getCreateTime, PropertyDO::getId);
         Page<PropertyDO> page = propertyMapper.selectPage(new Page<>(pageNum(pageQuery), pageSize(pageQuery)), wrapper);
         return toPage(page);
+    }
+
+    private void applyLocationFilters(LambdaQueryWrapper<PropertyDO> wrapper, PropertyQuery filters) {
+        // 旧房源只保存位置文字。选站后按站名查，兼容没有重复写线路的地址。
+        if (filters.getNeighborhood() != null) {
+            wrapper.apply("LOCATE({0}, " + LOCATION_TEXT + ") > 0", filters.getNeighborhood());
+        }
+        if (filters.getMetroStation() != null) {
+            wrapper.apply("LOCATE({0}, " + LOCATION_TEXT + ") > 0", filters.getMetroStation());
+        } else if (filters.getMetroLine() != null) {
+            var line = NUMBERED_LINE.matcher(filters.getMetroLine());
+            if (line.matches()) {
+                wrapper.apply("REGEXP_LIKE(" + LOCATION_TEXT + ", {0})", "(^|[^0-9])" + line.group(1) + " *号 *线");
+            } else {
+                wrapper.apply("LOCATE({0}, " + LOCATION_TEXT + ") > 0", filters.getMetroLine());
+            }
+        }
+    }
+
+    private void applyHousingFilters(LambdaQueryWrapper<PropertyDO> wrapper, PropertyQuery filters) {
+        if (filters.getRoomCount() != null) {
+            String count = ROOM_PATTERNS.get(filters.getRoomCount());
+            wrapper.apply("REGEXP_LIKE(layout, {0})", "(^|[^0-9一二两三四五六七八九十])" + count + " *[室房居卧]");
+        }
+        if (filters.getOrientation() != null) {
+            wrapper.apply("REGEXP_LIKE(orientation, {0})", "^(朝向?|正)?" + filters.getOrientation() + "(向|朝向|通透)?$");
+        }
+        if (filters.getFloorLevel() != null) {
+            applyFloorLevel(wrapper, filters.getFloorLevel());
+        }
+        if (filters.getAvailableWithinDays() != null) {
+            wrapper.le(PropertyDO::getAvailableFrom, LocalDate.now().plusDays(filters.getAvailableWithinDays()));
+        }
+        if (filters.getHighlights() != null) {
+            Arrays.stream(filters.getHighlights().split(",")).distinct().forEach(highlight -> {
+                String pattern = "(?<![没无不非禁])(" + HIGHLIGHT_PATTERNS.get(highlight) + ")";
+                wrapper
+                    .apply("REGEXP_LIKE(CONCAT_WS(' ', facilities, title, description, decoration, location_label), {0})", pattern);
+            });
+        }
+    }
+
+    private void applyFloorLevel(LambdaQueryWrapper<PropertyDO> wrapper, String level) {
+        int tier = switch (level) {
+            case "low" -> 1;
+            case "middle" -> 2;
+            case "high" -> 3;
+            default -> throw new IllegalArgumentException("楼层取值不合法");
+        };
+        String label = "^" + "低中高".charAt(tier - 1) + "(楼层|层)?([ （(，,/]|$)";
+        // 兼容「5/18」「5层/共18层」「5层（共18层）」。按总楼层三等分，格式未知时不推断。
+        String numbered = "^第?[1-9][0-9]{0,2} *[楼层]? *[/／（(,，] *共? *[1-9][0-9]{0,2} *[楼层]?[）)]?$";
+        wrapper.and(floor -> floor.apply("REGEXP_LIKE(floor_info, {0})", label).or().apply("""
+            CASE WHEN REGEXP_LIKE(floor_info, {0}) THEN
+                CEIL(3 * CAST(REGEXP_SUBSTR(floor_info, '[0-9]+', 1, 1) AS DECIMAL(10,4))
+                     / NULLIF(CAST(REGEXP_SUBSTR(floor_info, '[0-9]+', 1, 2) AS DECIMAL(10,4)), 0))
+            END = {1}
+            """, numbered, tier));
     }
 
     @Override
@@ -297,7 +377,25 @@ public class PropertyServiceImpl implements PropertyService {
 
     @Override
     public Long createForAdmin(Long ownerId, PropertyReq req) {
-        if (ownerId != null) {
+        if (req instanceof PropertyAdminCreateReq admin && admin.getOwnerPhone() != null) {
+            String phone = admin.getOwnerPhone();
+            if (!phone.matches(PropertyAdminCreateReq.OWNER_PHONE_PATTERN))
+                throw new BusinessException("请输入有效的房东手机号");
+            var matches = appUserMapper.selectList(Wrappers.<MiniappUserDO>lambdaQuery()
+                .select(MiniappUserDO::getId)
+                .eq(MiniappUserDO::getPhone, phone)
+                .eq(MiniappUserDO::getAccountStatus, 1)
+                .eq(MiniappUserDO::getDeleted, 0L)
+                .last("LIMIT 2"));
+            if (matches.isEmpty())
+                throw new BusinessException("房东手机号未匹配到已启用的小程序用户");
+            if (matches.size() > 1)
+                throw new BusinessException("房东手机号对应多个小程序用户，请仅使用用户 ID 指定房东");
+            Long matchedId = matches.get(0).getId();
+            if (ownerId != null && !ownerId.equals(matchedId))
+                throw new BusinessException("房东手机号与用户 ID 不匹配");
+            ownerId = matchedId;
+        } else if (ownerId != null) {
             var owner = appUserMapper.selectById(ownerId);
             if (owner == null || !Integer.valueOf(1).equals(owner.getAccountStatus()))
                 throw new BusinessException("请选择有效的小程序房东用户");

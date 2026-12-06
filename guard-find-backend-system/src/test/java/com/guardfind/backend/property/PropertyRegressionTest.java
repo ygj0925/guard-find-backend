@@ -17,6 +17,7 @@
 package com.guardfind.backend.property;
 
 import com.baomidou.mybatisplus.core.MybatisConfiguration;
+import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.baomidou.mybatisplus.core.conditions.Wrapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.baomidou.mybatisplus.extension.plugins.pagination.Page;
@@ -31,6 +32,9 @@ import com.guardfind.backend.property.model.req.*;
 import com.guardfind.backend.property.service.PropertyInteractionService;
 import com.guardfind.backend.property.service.impl.*;
 import org.apache.ibatis.builder.MapperBuilderAssistant;
+import org.apache.ibatis.mapping.Environment;
+import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
+import org.h2.jdbcx.JdbcDataSource;
 import org.junit.jupiter.api.*;
 import org.mockito.ArgumentCaptor;
 import cn.hutool.extra.spring.SpringUtil;
@@ -511,6 +515,59 @@ class PropertyRegressionTest {
         verify(properties).insert(inserted.capture());
         assertNull(inserted.getValue().getUserId());
         verifyNoInteractions(users);
+    }
+
+    @Test
+    void adminOwnerPhoneIsOptionalAndOnlyAcceptsFullMobileNumbers() {
+        var request = req();
+        try (var factory = Validation.buildDefaultValidatorFactory()) {
+            var validator = factory.getValidator();
+            for (String invalid : List.of("12345678901", "1381234", "13800000000x", "+8613800000000")) {
+                request.setOwnerPhone(invalid);
+                assertFalse(validator.validateProperty(request, "ownerPhone").isEmpty());
+                assertThrows(BusinessException.class, () -> service.createForAdmin(null, request));
+            }
+            request.setOwnerPhone("   ");
+            assertNull(request.getOwnerPhone());
+            assertTrue(validator.validate(request).isEmpty());
+        }
+        verifyNoInteractions(users, properties);
+        service.createForAdmin(2L, request);
+        verify(properties).insert(argThat((PropertyDO p) -> p.getUserId().equals(2L)));
+    }
+
+    @Test
+    void adminOwnerPhoneMustResolveToOneActiveUserAndAgreeWithExplicitId() throws Exception {
+        var dataSource = new JdbcDataSource();
+        dataSource.setURL("jdbc:h2:mem:owner_" + java.util.UUID.randomUUID() + ";MODE=MySQL");
+        var config = new MybatisConfiguration();
+        config.setEnvironment(new Environment("owners", new JdbcTransactionFactory(), dataSource));
+        config.addMapper(MiniappUserMapper.class);
+        try (var session = new MybatisSqlSessionFactoryBuilder().build(config).openSession(true); var sql = session
+            .getConnection()
+            .createStatement()) {
+            sql.execute("CREATE TABLE gf_miniapp_user(id BIGINT PRIMARY KEY,phone VARCHAR(20),account_status INT,deleted BIGINT)");
+            sql.execute("INSERT INTO gf_miniapp_user VALUES (1,'13800000000',1,0),(2,'13800000000',2,0)," + "(3,'13800000000',1,3),(4,'13900000000',1,0),(5,'13900000000',1,0)");
+            var adminService = new PropertyServiceImpl(properties, session
+                .getMapper(MiniappUserMapper.class), interactions, mock(com.guardfind.backend.property.service.PropertyHomeService.class));
+            var request = req();
+            request.setContactPhone("13700000000");
+            request.setOwnerPhone(" 13800000000 ");
+            assertEquals("13800000000", request.getOwnerPhone());
+            adminService.createForAdmin(null, request);
+            adminService.createForAdmin(1L, request);
+            assertThrows(BusinessException.class, () -> adminService.createForAdmin(4L, request));
+            request.setOwnerPhone("13900000000");
+            assertThrows(BusinessException.class, () -> adminService.createForAdmin(null, request));
+            request.setOwnerPhone("13600000000");
+            assertThrows(BusinessException.class, () -> adminService.createForAdmin(null, request));
+            var inserted = ArgumentCaptor.forClass(PropertyDO.class);
+            verify(properties, times(2)).insert(inserted.capture());
+            for (var property : inserted.getAllValues()) {
+                assertEquals(1L, property.getUserId());
+                assertEquals("13700000000", property.getContactPhone());
+            }
+        }
     }
 
     @Test
