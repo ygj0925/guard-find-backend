@@ -38,6 +38,7 @@ import org.junit.jupiter.api.Test;
 import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.util.ReflectionTestUtils;
 import top.continew.starter.cache.redisson.util.RedisLockUtils;
+import top.continew.starter.core.exception.BusinessException;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -49,7 +50,7 @@ import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
-class FileUploadAuditTest {
+class FileUploadAuditTest extends AuthorizationTestSupport {
     private static final String PARENT_PATH = "property/miniapp/42/";
 
     private FileMapper mapper;
@@ -117,6 +118,77 @@ class FileUploadAuditTest {
         ReflectionTestUtils.setField(service, "storageService", storages);
         lock = mock(RedisLockUtils.class);
         when(lock.isLocked()).thenReturn(true);
+    }
+
+    @Test
+    void switchedStorageUsesAnIsolatedDirectoryAndMatchingObjectPath() {
+        var oldRoot = new FileDO();
+        oldRoot.setStorageId(1L);
+        oldRoot.setPath("/property");
+        storage.setCode("oss");
+        when(query.one()).thenReturn(oldRoot).thenReturn(null);
+        when(uploaded.getPath()).thenReturn("storage-7/" + PARENT_PATH);
+        when(uploaded.getUrl()).thenReturn("storage-7/" + PARENT_PATH + "a.png");
+        storage.setDomain("https://images.example.com");
+        try (var locks = mockStatic(RedisLockUtils.class)) {
+            locks.when(() -> RedisLockUtils.tryLock(anyString())).thenReturn(lock);
+            service.upload(image(), PARENT_PATH, null, 42L);
+            verify(pretreatment).setPlatform("oss");
+            verify(pretreatment).setPath("storage-7/" + PARENT_PATH);
+            // Directory lookup and file-name collision check both use the canonical path.
+            verify(query, times(2)).eq(any(), eq("/storage-7/property/miniapp/42"));
+            assertEquals(List
+                .of("/storage-7", "/storage-7/property", "/storage-7/property/miniapp", "/storage-7/property/miniapp/42", "/storage-7/property/miniapp/42/a.png"), inserted
+                    .stream()
+                    .map(FileDO::getPath)
+                    .toList());
+            assertTrue(inserted.stream().allMatch(file -> file.getStorageId().equals(7L)));
+            assertEquals(1L, oldRoot.getStorageId());
+            assertEquals("/property", oldRoot.getPath());
+        }
+    }
+
+    @Test
+    void sameStorageReusesTheOriginalUploadPath() {
+        var root = new FileDO();
+        root.setStorageId(storage.getId());
+        when(query.one()).thenReturn(root, root, null);
+        try (var locks = mockStatic(RedisLockUtils.class)) {
+            locks.when(() -> RedisLockUtils.tryLock(anyString())).thenReturn(lock);
+            service.upload(image(), PARENT_PATH, null, 42L);
+            verify(pretreatment).setPath(PARENT_PATH);
+            verify(query, times(2)).eq(any(), eq("/property/miniapp/42"));
+            assertEquals(List.of("/property/miniapp", "/property/miniapp/42"), inserted.stream()
+                .filter(file -> file.getType() == FileTypeEnum.DIR)
+                .map(FileDO::getPath)
+                .toList());
+        }
+    }
+
+    @Test
+    void explicitDirectoryAndOccupiedFallbackNeverWriteAcrossStorageBoundaries() {
+        var foreign = new FileDO();
+        foreign.setStorageId(1L);
+        when(query.one()).thenReturn(foreign);
+        try (var locks = mockStatic(RedisLockUtils.class)) {
+            locks.when(() -> RedisLockUtils.tryLock(anyString())).thenReturn(lock);
+            assertThrows(BusinessException.class, () -> service.upload(image(), "/property", null, 42L));
+            assertThrows(BusinessException.class, () -> service.upload(image(), PARENT_PATH, null, 42L));
+            verify(query).eq(any(), eq("/storage-7"));
+            verify(pretreatment, never()).upload();
+            assertTrue(inserted.isEmpty());
+        }
+    }
+
+    @Test
+    void lockTimeoutDoesNotBypassDirectoryOwnershipCheck() {
+        when(lock.isLocked()).thenReturn(false);
+        try (var locks = mockStatic(RedisLockUtils.class)) {
+            locks.when(() -> RedisLockUtils.tryLock(anyString())).thenReturn(lock);
+            assertThrows(BusinessException.class, () -> service.upload(image(), PARENT_PATH, null, 42L));
+            verify(pretreatment, never()).upload();
+            assertTrue(inserted.isEmpty());
+        }
     }
 
     @Test

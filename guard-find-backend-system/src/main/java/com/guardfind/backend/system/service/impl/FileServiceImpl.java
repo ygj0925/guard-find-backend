@@ -238,12 +238,14 @@ public class FileServiceImpl extends BaseServiceImpl<FileMapper, FileDO, FileRes
         StorageDO storage = storageService.getByCode(storageCode);
         CheckUtils.throwIf(DisEnableStatusEnum.DISABLE.equals(storage.getStatus()), "请先启用存储 [{}]", storage.getCode());
 
-        // 创建父级目录
-        this.createParentDir(parentPath, storage, createUser);
+        String targetPath = resolveUploadPath(parentPath, storage);
+        this.createParentDir(targetPath, storage, createUser);
+        String objectPath = this.pretreatmentPath(targetPath);
 
-        // 生成唯一文件名（处理重名情况）
+        // 与 FileDO 保存的 parent_path 保持一致，避免同名图片覆盖已有对象。
+        String directory = StringConstants.SLASH + StrUtil.removeSuffix(objectPath, StringConstants.SLASH);
         String originalFileName = getOriginalFileName(file);
-        String uniqueFileName = FileNameGenerator.generateUniqueName(originalFileName, parentPath, storage
+        String uniqueFileName = FileNameGenerator.generateUniqueName(originalFileName, directory, storage
             .getId(), baseMapper);
 
         UploadPretreatment uploadPretreatment = fileStorageService.of(file)
@@ -251,7 +253,7 @@ public class FileServiceImpl extends BaseServiceImpl<FileMapper, FileDO, FileRes
             .setHashCalculatorSha256(true)
             .putAttr(ClassUtil.getClassName(StorageDO.class, false), storage)
             .putAttr("createUser", createUser)
-            .setPath(this.pretreatmentPath(parentPath))
+            .setPath(objectPath)
             .setSaveFilename(uniqueFileName)
             .setOriginalFilename(uniqueFileName);
         // 图片文件生成缩略图
@@ -314,6 +316,20 @@ public class FileServiceImpl extends BaseServiceImpl<FileMapper, FileDO, FileRes
         return StrUtil.appendIfMissing(StrUtil.removePrefix(path, StringConstants.SLASH), StringConstants.SLASH);
     }
 
+    // 文件管理器按全局路径浏览目录。切换存储时，仅为冲突的相对上传路径另建独立目录，
+    // 保留原目录及其文件归属。用户明确选择的绝对目录仍严格校验所属存储。
+    private String resolveUploadPath(String parentPath, StorageDO storage) {
+        if (StrUtil.isBlank(parentPath) || parentPath.startsWith(StringConstants.SLASH)) {
+            return parentPath;
+        }
+        String root = StringConstants.SLASH + StrUtil.subBefore(parentPath, StringConstants.SLASH, false);
+        FileDO dir = baseMapper.lambdaQuery().eq(FileDO::getPath, root).eq(FileDO::getType, FileTypeEnum.DIR).one();
+        if (dir != null && !storage.getId().equals(dir.getStorageId())) {
+            return "storage-" + storage.getId() + "/" + parentPath;
+        }
+        return parentPath;
+    }
+
     /**
      * 创建上级文件夹（支持多级）
      *
@@ -330,14 +346,14 @@ public class FileServiceImpl extends BaseServiceImpl<FileMapper, FileDO, FileRes
     }
 
     private void createParentDir(String parentPath, StorageDO storage, Long createUser) {
-        String lockKey = StrUtil.format("Lock:{}:{}", storage.getCode(), parentPath);
+        if (StrUtil.isBlank(parentPath) || StringConstants.SLASH.equals(parentPath)) {
+            return;
+        }
+        // 同一根目录的不同子路径也可能同时首次上传，不能按存储或完整路径分别加锁。
+        String root = StrUtil.subBefore(StrUtil.removePrefix(parentPath, "/"), "/", false);
+        String lockKey = "Lock:file-dir:" + root.toLowerCase(java.util.Locale.ROOT);
         try (RedisLockUtils lock = RedisLockUtils.tryLock(lockKey)) {
-            if (!lock.isLocked()) {
-                return; // 获取锁失败，直接返回
-            }
-            if (StrUtil.isBlank(parentPath) || StringConstants.SLASH.equals(parentPath)) {
-                return;
-            }
+            CheckUtils.throwIf(!lock.isLocked(), "文件夹正在创建，请稍后重试");
             // user/avatar/ => user、avatar
             String[] parentPathParts = StrUtil.split(parentPath, StringConstants.SLASH, false, true)
                 .toArray(String[]::new);

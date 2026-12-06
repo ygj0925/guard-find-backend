@@ -22,6 +22,7 @@ import cn.dev33.satoken.stp.StpUtil;
 import com.guardfind.backend.miniapp.context.MiniappUserContextHolder;
 import com.guardfind.backend.system.service.FileService;
 import lombok.RequiredArgsConstructor;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 import top.continew.starter.core.exception.BusinessException;
@@ -38,6 +39,10 @@ import java.util.Locale;
 @RequiredArgsConstructor
 public class PropertyImageController {
     private final FileService files;
+
+    // 可单独指定房源图片存储，避免切换全局默认值影响头像等其他业务。
+    @Value("${guardfind.property.image-storage-code:}")
+    private String imageStorageCode;
 
     @PostMapping("/miniapp/property/images")
     @RateLimiter(name = "MINIAPP:PROPERTY:IMAGE", rate = 30, interval = 60, type = LimitType.IP)
@@ -77,7 +82,8 @@ public class PropertyImageController {
             }
         }
         String serverSelectedPath = "property/" + actor + "/" + LocalDate.now() + "/";
-        var info = files.upload(file, serverSelectedPath, null, createUser);
+        String storageCode = imageStorageCode == null || imageStorageCode.isBlank() ? null : imageStorageCode.trim();
+        var info = files.upload(file, serverSelectedPath, storageCode, createUser);
         if (info == null || info.getUrl() == null || !info.getUrl().matches("^https?://[^\\s]+$"))
             throw new BusinessException("请先在后台存储管理中配置图片的公网访问地址");
         return Map.of("url", info.getUrl());

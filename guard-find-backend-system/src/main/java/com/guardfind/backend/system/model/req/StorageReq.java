@@ -19,11 +19,13 @@ package com.guardfind.backend.system.model.req;
 import cn.sticki.spel.validator.constrain.SpelNotBlank;
 import cn.sticki.spel.validator.jakarta.SpelValid;
 import com.fasterxml.jackson.annotation.JsonIgnore;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import lombok.Data;
+import lombok.ToString;
 import org.hibernate.validator.constraints.Length;
 import com.guardfind.backend.common.constant.RegexConstants;
 import com.guardfind.backend.common.enums.DisEnableStatusEnum;
@@ -76,18 +78,21 @@ public class StorageReq implements Serializable {
     @Schema(description = "Access Key", example = "LBAI4Fp4dXYcZamU5EXTBdTa")
     @Length(max = 255, message = "Access Key长度不能超过 {max} 个字符")
     @NotBlank(message = "Access Key不能为空", groups = ValidationGroup.Storage.OSS.class)
+    @ToString.Exclude
     private String accessKey;
 
     /**
      * Secret Key
      */
     @Schema(description = "Secret Key", example = "RSA 公钥加密的 Secret Key")
+    @ToString.Exclude
+    @JsonProperty(access = JsonProperty.Access.WRITE_ONLY)
     private String secretKey;
 
     /**
      * Endpoint
      */
-    @Schema(description = "Endpoint", example = "http://oss-cn-shanghai.aliyuncs.com")
+    @Schema(description = "Endpoint", example = "https://oss-cn-shanghai.aliyuncs.com")
     @Length(max = 255, message = "Endpoint长度不能超过 {max} 个字符")
     @NotBlank(message = "Endpoint不能为空", groups = ValidationGroup.Storage.OSS.class)
     @Pattern(regexp = RegexConstants.URL_HTTP, message = "Endpoint格式不正确", groups = ValidationGroup.Storage.OSS.class)

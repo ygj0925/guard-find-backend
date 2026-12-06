@@ -21,6 +21,7 @@ import cn.hutool.core.util.StrUtil;
 import lombok.Getter;
 import lombok.RequiredArgsConstructor;
 import com.guardfind.backend.common.constant.RegexConstants;
+import com.guardfind.backend.system.config.file.AliyunOssEndpoint;
 import com.guardfind.backend.system.model.req.StorageReq;
 import com.guardfind.backend.system.validation.ValidationGroup;
 import top.continew.starter.core.constant.StringConstants;
@@ -64,6 +65,15 @@ public enum StorageTypeEnum implements BaseEnum<Integer> {
         @Override
         public void validate(StorageReq req) {
             ValidationUtils.validate(req, ValidationGroup.Storage.OSS.class);
+            AliyunOssEndpoint.parse(req.getEndpoint()).ifPresent(oss -> {
+                ValidationUtils.throwIf(!req.getBucketName()
+                    .matches("[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"), "请填写正确的阿里云 Bucket 名称，不含协议、域名或目录");
+                if (StrUtil.isNotBlank(req.getDomain())) {
+                    ValidationUtils.throwIf(!req.getDomain().startsWith("https://") || req.getDomain()
+                        .contains("?") || req.getDomain().contains("#") || req.getDomain()
+                            .contains("-internal.aliyuncs.com"), "请填写客户端可访问的 HTTPS 图片域名，不能包含内网地址或查询参数");
+                }
+            });
             ValidationUtils.throwIf(StrUtil.isNotBlank(req.getDomain()) && !ReUtil
                 .isMatch(RegexConstants.URL_HTTP_NOT_IP, req.getDomain()), "域名格式不正确");
         }

@@ -376,6 +376,11 @@ auth:
 
 
 ---
+guardfind:
+  property:
+    # 填写后台已启用的存储编码，留空则使用系统默认存储。
+    image-storage-code: ${GUARDFIND_PROPERTY_IMAGE_STORAGE_CODE:}
+
 miniapp:
   wechat:
     app-id: ${MINIAPP_WECHAT_APP_ID:}

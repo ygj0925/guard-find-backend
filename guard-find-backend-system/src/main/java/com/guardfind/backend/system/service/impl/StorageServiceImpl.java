@@ -28,10 +28,14 @@ import org.dromara.x.file.storage.core.FileStorageServiceBuilder;
 import org.dromara.x.file.storage.core.platform.FileStorage;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import com.guardfind.backend.common.base.service.BaseServiceImpl;
 import com.guardfind.backend.common.enums.DisEnableStatusEnum;
 import com.guardfind.backend.common.model.req.CommonStatusUpdateReq;
 import com.guardfind.backend.common.util.SecureUtils;
+import com.guardfind.backend.system.config.file.AliyunOssEndpoint;
+import com.guardfind.backend.system.factory.S3ClientFactory;
 import com.guardfind.backend.system.enums.StorageTypeEnum;
 import com.guardfind.backend.system.mapper.StorageMapper;
 import com.guardfind.backend.system.model.entity.StorageDO;
@@ -60,11 +64,15 @@ import java.util.concurrent.CopyOnWriteArrayList;
 public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO, StorageResp, StorageResp, StorageQuery, StorageReq> implements StorageService {
 
     private final FileStorageService fileStorageService;
+    private final S3ClientFactory s3ClientFactory;
     @Resource
     private FileService fileService;
 
     @Override
     public void beforeCreate(StorageReq req) {
+        if (req.getStatus() == null) {
+            req.setStatus(DisEnableStatusEnum.ENABLE);
+        }
         // 解密密钥
         if (StorageTypeEnum.OSS.equals(req.getType())) {
             ValidationUtils.throwIfBlank(req.getSecretKey(), "Secret Key不能为空");
@@ -80,7 +88,8 @@ public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO
         req.setIsDefault(false);
         // 加载存储引擎
         if (DisEnableStatusEnum.ENABLE.equals(req.getStatus())) {
-            this.load(BeanUtil.copyProperties(req, StorageDO.class));
+            StorageDO storage = BeanUtil.copyProperties(req, StorageDO.class);
+            afterCommit(() -> this.load(storage));
         }
     }
 
@@ -88,28 +97,31 @@ public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO
     public void beforeUpdate(StorageReq req, Long id) {
         // 解密密钥
         StorageDO oldStorage = super.getById(id);
+        if (req.getStatus() == null) {
+            req.setStatus(oldStorage.getStatus());
+        }
         if (StorageTypeEnum.OSS.equals(req.getType())) {
+            ValidationUtils.throwIf(StrUtil.isBlank(req.getSecretKey()) && !StrUtil.equals(req
+                .getAccessKey(), oldStorage.getAccessKey()), "修改 AccessKey ID 时请同时填写新的 AccessKey Secret");
             req.setSecretKey(this.decryptSecretKey(req.getSecretKey(), oldStorage));
         }
         // 校验存储类型、存储编码、回收站配置、状态
         CheckUtils.throwIfNotEqual(req.getType(), oldStorage.getType(), "不允许修改存储类型");
         CheckUtils.throwIfNotEqual(req.getCode(), oldStorage.getCode(), "不允许修改存储编码");
+        req.getType().validate(req);
+        req.getType().pretreatment(req);
         CheckUtils.throwIfNotEqual(req.getRecycleBinEnabled(), oldStorage.getRecycleBinEnabled(), "不允许修改回收站配置");
         CheckUtils.throwIfNotEqual(req.getRecycleBinPath(), oldStorage.getRecycleBinPath(), "不允许修改回收站配置");
         DisEnableStatusEnum newStatus = req.getStatus();
         CheckUtils.throwIf(Boolean.TRUE.equals(oldStorage.getIsDefault()) && DisEnableStatusEnum.DISABLE
             .equals(newStatus), "[{}] 是默认存储，不允许禁用", oldStorage.getName());
-        // 指定配置参数校验及预处理
-        StorageTypeEnum storageType = req.getType();
-        storageType.validate(req);
-        storageType.pretreatment(req);
-        // 卸载存储引擎
-        this.unload(oldStorage);
-        // 加载存储引擎
-        if (DisEnableStatusEnum.ENABLE.equals(newStatus)) {
-            BeanUtil.copyProperties(req, oldStorage);
-            this.load(oldStorage);
-        }
+        StorageDO replacement = BeanUtil.copyProperties(req, StorageDO.class);
+        afterCommit(() -> {
+            this.unload(oldStorage);
+            if (DisEnableStatusEnum.ENABLE.equals(newStatus)) {
+                this.load(replacement);
+            }
+        });
     }
 
     @Override
@@ -119,7 +131,7 @@ public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO
         storageList.forEach(storage -> {
             CheckUtils.throwIfEqual(Boolean.TRUE, storage.getIsDefault(), "[{}] 是默认存储，不允许删除", storage.getName());
             // 卸载存储引擎
-            this.unload(storage);
+            afterCommit(() -> this.unload(storage));
         });
     }
 
@@ -137,15 +149,29 @@ public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO
         // 加载、卸载存储引擎
         switch (newStatus) {
             case ENABLE:
-                this.load(storage);
+                afterCommit(() -> this.load(storage));
                 break;
             case DISABLE:
                 CheckUtils.throwIfEqual(Boolean.TRUE, storage.getIsDefault(), "[{}] 是默认存储，不允许禁用", storage.getName());
-                this.unload(storage);
+                afterCommit(() -> this.unload(storage));
                 break;
             default:
                 break;
         }
+    }
+
+    // 配置回滚时，不能让运行中的上传引擎继续使用未保存的密钥或地址。
+    private static void afterCommit(Runnable change) {
+        if (!TransactionSynchronizationManager.isSynchronizationActive()) {
+            change.run();
+            return;
+        }
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                change.run();
+            }
+        });
     }
 
     @Override
@@ -197,7 +223,9 @@ public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO
                 config.setPlatform(storage.getCode());
                 config.setAccessKey(storage.getAccessKey());
                 config.setSecretKey(storage.getSecretKey());
-                config.setEndPoint(storage.getEndpoint());
+                var aliyun = AliyunOssEndpoint.parse(storage.getEndpoint());
+                config.setEndPoint(aliyun.map(AliyunOssEndpoint::uploadUrl).orElse(storage.getEndpoint()));
+                aliyun.ifPresent(oss -> config.setRegion(oss.region()));
                 config.setBucketName(storage.getBucketName());
                 fileStorageList.addAll(FileStorageServiceBuilder.buildAmazonS3FileStorage(Collections
                     .singletonList(config), null));
@@ -208,6 +236,9 @@ public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO
 
     @Override
     public void unload(StorageDO storage) {
+        if (StorageTypeEnum.OSS.equals(storage.getType())) {
+            s3ClientFactory.evict(storage.getCode());
+        }
         FileStorage fileStorage = fileStorageService.getFileStorage(storage.getCode());
         if (fileStorage == null) {
             return;
@@ -236,7 +267,7 @@ public class StorageServiceImpl extends BaseServiceImpl<StorageMapper, StorageDO
         }
         // 解密
         String secretKey = ExceptionUtils.exToNull(() -> SecureUtils.decryptByRsaPrivateKey(encryptSecretKey));
-        ValidationUtils.throwIfNull(secretKey, "私有密钥解密失败");
+        ValidationUtils.throwIfBlank(secretKey, "私有密钥解密失败，请检查管理端与后端的 RSA 配置");
         ValidationUtils.throwIf(secretKey.length() > 255, "私有密钥长度不能超过 255 个字符");
         return secretKey;
     }

@@ -22,6 +22,8 @@ import cn.hutool.core.util.StrUtil;
 import cn.hutool.core.util.URLUtil;
 import com.baomidou.mybatisplus.annotation.TableName;
 import lombok.Data;
+import lombok.ToString;
+import com.guardfind.backend.system.config.file.AliyunOssEndpoint;
 import com.guardfind.backend.common.base.model.entity.BaseDO;
 import com.guardfind.backend.common.enums.DisEnableStatusEnum;
 import com.guardfind.backend.system.enums.StorageTypeEnum;
@@ -63,12 +65,14 @@ public class StorageDO extends BaseDO {
      * Access Key
      */
     @FieldEncrypt
+    @ToString.Exclude
     private String accessKey;
 
     /**
      * Secret Key
      */
     @FieldEncrypt
+    @ToString.Exclude
     private String secretKey;
 
     /**
@@ -129,6 +133,10 @@ public class StorageDO extends BaseDO {
     public String getUrlPrefix() {
         if (StrUtil.isNotBlank(this.domain) || StorageTypeEnum.LOCAL.equals(this.type)) {
             return StrUtil.appendIfMissing(this.domain, StringConstants.SLASH);
+        }
+        var aliyun = AliyunOssEndpoint.parse(this.endpoint);
+        if (aliyun.isPresent()) {
+            return aliyun.get().publicUrl(this.bucketName);
         }
         URL url = URLUtil.url(this.endpoint);
         String host = url.getHost();

@@ -21,6 +21,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.core.checksums.RequestChecksumCalculation;
+import software.amazon.awssdk.core.checksums.ResponseChecksumValidation;
+import com.guardfind.backend.system.config.file.AliyunOssEndpoint;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.S3Configuration;
@@ -31,8 +34,7 @@ import java.net.URI;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * 异步 S3 客户端工厂
- * <p>支持多 endpoint / 多 accessKey 的动态客户端池</p>
+ * 分片上传使用的 S3 客户端。存储配置变更时按编码淘汰旧凭据。
  */
 @Slf4j
 @Component
@@ -41,21 +43,35 @@ public class S3ClientFactory {
     private final ConcurrentHashMap<String, S3Client> CLIENT_CACHE = new ConcurrentHashMap<>();
 
     public S3Client getClient(StorageDO storage) {
-        String key = storage.getEndpoint() + "|" + storage.getAccessKey();
-        return CLIENT_CACHE.computeIfAbsent(key, k -> {
+        return CLIENT_CACHE.computeIfAbsent(storage.getCode(), k -> {
             StaticCredentialsProvider auth = StaticCredentialsProvider.create(AwsBasicCredentials.create(storage
                 .getAccessKey(), storage.getSecretKey()));
-            return S3Client.builder()
+            var aliyun = AliyunOssEndpoint.parse(storage.getEndpoint());
+            var builder = S3Client.builder()
                 .credentialsProvider(auth)
-                .endpointOverride(URI.create(storage.getEndpoint()))
+                .endpointOverride(URI.create(aliyun.map(AliyunOssEndpoint::uploadUrl).orElse(storage.getEndpoint())))
                 .region(Region.US_EAST_1)
-                .serviceConfiguration(S3Configuration.builder().chunkedEncodingEnabled(false).build())
-                .build();
+                .serviceConfiguration(S3Configuration.builder().chunkedEncodingEnabled(false).build());
+            if (aliyun.isPresent()) {
+                builder.region(Region.of(aliyun.get().region()))
+                    .forcePathStyle(false)
+                    .requestChecksumCalculation(RequestChecksumCalculation.WHEN_REQUIRED)
+                    .responseChecksumValidation(ResponseChecksumValidation.WHEN_REQUIRED);
+            }
+            return builder.build();
         });
+    }
+
+    public void evict(String code) {
+        S3Client client = CLIENT_CACHE.remove(code);
+        if (client != null) {
+            client.close();
+        }
     }
 
     @PreDestroy
     public void closeAll() {
         CLIENT_CACHE.values().forEach(SdkAutoCloseable::close);
+        CLIENT_CACHE.clear();
     }
 }

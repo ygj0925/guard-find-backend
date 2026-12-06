@@ -104,6 +104,22 @@ class PropertyImageTest {
         }
     }
 
+    @Test
+    void dedicatedStorageAppliesToBothClientsWithoutChangingTheDefault() throws Exception {
+        org.springframework.test.util.ReflectionTestUtils.setField(controller, "imageStorageCode", "aliyun_oss");
+        var file = validImage();
+        var info = new FileInfo();
+        info.setUrl("https://images.example.com/property/a.png");
+        when(storage.upload(eq(file), anyString(), eq("aliyun_oss"), anyLong())).thenReturn(info);
+        try (var backend = mockStatic(StpUtil.class)) {
+            backend.when(StpUtil::getLoginIdAsLong).thenReturn(99L);
+            assertEquals(info.getUrl(), controller.admin(file).get("url"));
+            assertEquals(info.getUrl(), controller.miniapp(file).get("url"));
+            verify(storage).upload(eq(file), startsWith("property/admin/99/"), eq("aliyun_oss"), eq(99L));
+            verify(storage).upload(eq(file), startsWith("property/miniapp/1/"), eq("aliyun_oss"), eq(1L));
+        }
+    }
+
     private MockMultipartFile validImage() throws Exception {
         var bytes = new ByteArrayOutputStream();
         ImageIO.write(new BufferedImage(1, 1, BufferedImage.TYPE_INT_RGB), "png", bytes);
